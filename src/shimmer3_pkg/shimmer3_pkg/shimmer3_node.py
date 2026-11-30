@@ -11,7 +11,7 @@ FRAMESIZE = 8 # 1byte packet type + 3byte timestamp + 2 byte PPG(Int A13) + 2 by
 TICKS_PER_SAMPLE = int(32768 / 50) # the Shimmer's 32768 Hz clock at the 50 Hz sampling rate set below: exactly 655 per packet
 ACK_TIMEOUT = 3.0 # s
 TICK_TOLERANCE = 2 # device clock ticks a real packet's timestamp step may be off a whole number of samples
-MAX_STEP = 10 * 50 # samples: a longer jump in the device clock is a misread timestamp, not a gap
+MAX_STEP = 10 * 50 # samples: a longer jump in the device clock isn't counted as lost samples (the gap is reported instead)
 
 class ros2_shimmer3(Node):
     def __init__(self):
@@ -206,21 +206,23 @@ class ros2_shimmer3(Node):
         # FIXED 2026-11-30: used to read whole 8-byte frames and discard a
         # short read, which shifts every later packet; bytes now accumulate.
         # A packet is only trusted if it starts with 0x00 (data packet) and the
-        # next one does too, a whole number of samples later on the device
-        # clock. 0x00 alone is not enough: it is common inside packets, and
-        # misaligned "packets" were published as garbage and counted as
-        # thousands of lost samples. Checking the next packet also catches a
-        # packet cut short by bytes lost on a weak link (its header is fine).
-        while len(self.buffer) < 2 * FRAMESIZE:
-            data = self.ser.read(2 * FRAMESIZE - len(self.buffer))
+        # next packet starts at least FRAMESIZE bytes later, a whole number of
+        # samples later on the device clock. 0x00 alone is not enough: it is
+        # common inside packets, and misaligned "packets" were published as
+        # garbage and counted as thousands of lost samples. A next packet
+        # starting early means this one was cut short by bytes lost on a weak
+        # link; stray bytes after it are skipped on the next call.
+        while len(self.buffer) < 3 * FRAMESIZE:
+            data = self.ser.read(3 * FRAMESIZE - len(self.buffer))
             if not data:
                 return None
             self.buffer += data
         timestamp = int.from_bytes(self.buffer[1:4], 'little')
-        next_timestamp = int.from_bytes(self.buffer[FRAMESIZE + 1:FRAMESIZE + 4], 'little')
-        if not (self.buffer[0] == 0x00 and self.buffer[FRAMESIZE] == 0x00 and
-                self.clock_steps(timestamp, next_timestamp) is not None):
-            del self.buffer[0] # not the start of a data packet: drop a byte until one is
+        next_start = next((k for k in range(1, 2 * FRAMESIZE + 1) if self.buffer[k] == 0x00 and
+                           self.clock_steps(timestamp, int.from_bytes(self.buffer[k + 1:k + 4], 'little'),
+                                            max_steps=1 << 24) is not None), None)
+        if self.buffer[0] != 0x00 or next_start is None or next_start < FRAMESIZE:
+            del self.buffer[0] # not the start of a whole data packet: drop a byte until one is
             self.sync_errors += 1
             return None
         # samples since the previous packet; a jump too long to believe (or
@@ -253,12 +255,13 @@ class ros2_shimmer3(Node):
         PPG_mv = PPG_raw * (3000.0/4095.0)
         return (n_steps, float(GSR_ohm), float(PPG_mv))
 
-    def clock_steps(self, previous, timestamp):
+    def clock_steps(self, previous, timestamp, max_steps=MAX_STEP):
         """Samples between two device timestamps (3 bytes, 32768 Hz, wraps
-        every 512 s), or None if the step isn't a whole number of samples."""
+        every 512 s), or None if the step isn't a whole number of samples
+        or is more than max_steps."""
         ticks = (timestamp - previous) % (1 << 24)
         n = round(ticks / TICKS_PER_SAMPLE)
-        if not 1 <= n <= MAX_STEP or abs(ticks - n * TICKS_PER_SAMPLE) > TICK_TOLERANCE:
+        if not 1 <= n <= max_steps or abs(ticks - n * TICKS_PER_SAMPLE) > TICK_TOLERANCE:
             return None
         return n
 
