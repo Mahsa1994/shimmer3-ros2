@@ -37,6 +37,15 @@
       - Uses `heartpy`'s machine learning models to clean data and determine peaks from a rolling buffer.
       - Calculates bpm from peaklist, providing some cleaning using reasonable upper limits and sample-to-sample heartrate variability (e.g, its unreasonable for two samples 1/50th of a second apart to register heartrates as wide apart as 20bpm) 
       - Publishes heartrate as a single `live_bpm` and rolling buffer `bpm_buffer` for plotting. 
+  -  `gsr_detector_node`
+      - Subscribes to `shimmer3_node`'s `biosensors/shimmer3_gsr/gsr` topic (skin resistance, kOhm).
+      - Converts it to skin conductance (uS = 1000 / kOhm), smooths it (1 Hz low-pass) and splits it into the slow tonic level (0.05 Hz low-pass) and the fast phasic rest.
+      - Detects skin conductance responses (SCRs): a peak that rose at least `scr_min_amplitude` above where its steep rise began, within the 5 s before the peak.
+      - Publishes at 10 Hz, only while raw samples arrive: `live_gsr` (uS), `gsr_tonic` (uS), `gsr_phasic` (uS), and one `gsr_scr` message per detected SCR (its amplitude, uS).
+      - Outside the sensor's valid range it publishes 0 and says why in its status line: no skin contact (below 0.1 uS, i.e. above 10 MOhm - an open circuit even reads negative kOhm) or shorted electrodes (above 125 uS, i.e. below 8 kOhm, the GSR+'s lower limit).
+      - Reference values: the GSR+ measures 8 kOhm-4.7 MOhm (125-0.2 uS); skin is typically 1-21 uS ([GSR+ user guide](https://www.shimmersensing.com/support/documentation/shimmer3/hardware/gsr-plus/)). `Shimmer3_GSR_and_PPG_Sample_Data/` holds Shimmer's own sample recording (GSR 0.7-1.4 uS, earlobe PPG with a clear pulse) for comparison.
+      - Never put the electrodes or the PPG clip on a person while the Shimmer is in its USB dock (Shimmer safety note).
+      - These are for live monitoring. The raw kOhm topic stays the ground truth for analysis; recompute from it offline (e.g. with NeuroKit2) rather than relying on the live SCRs.
   -  `matplotter_node`
       - Subscribes to `bpm_detector_node`'s `bpm_buffer` and outputs a window
       - Can be toggled via launch parameter, on by default. 
@@ -99,7 +108,21 @@ ros2 launch shimmer3_pkg shimmer3.launch.py # launch file
 Launch Parameters:<br>
 `ppg_buffer_length`: PPG buffer length with which BPM is found. The smaller, the less filtering, and the more noise.<br>
 `hrv_limit`: Maximum plausible change in heart rate between successive beats<br>
+`scr_min_amplitude`: Smallest skin conductance rise (uS) counted as an SCR. Default 0.02; raise it (e.g. 0.05) if `gsr_scr` fires on noise.<br>
 `liveplot`: Toggles Matplot window.  Default on.
+
+*Reading the log*
+
+After connecting, each node prints one status line every 10 s (`status_period` parameter): INFO when its signal is fine, WARN or ERROR with the likely cause when not. A healthy run looks like:
+```
+[INFO] [shimmer3_node]: Connected. Streaming GSR + PPG at 50 Hz.
+[INFO] [shimmer3_node]: Stream OK: 50.0 Hz, no samples lost
+[INFO] [bpm_detector_node]: PPG OK: 50.0 Hz, heart rate 72 bpm
+[INFO] [gsr_detector_node]: GSR OK: 50.0 Hz, 4.21 uS, 1 SCR in the last 10 s
+```
+- `shimmer3_node` - the Bluetooth stream: connection attempts (with `rfcomm`'s own error, e.g. "Device or resource busy" = another program holds the sensor), lost samples (from the sensor's own clock), pauses, and no data at all.
+- `bpm_detector_node` - PPG: reads 0 mV (clip unplugged / unpowered), no clear pulse (clip off, loose, moving), implausible or noisy heart rate. The first 10 s say "collecting" while its buffer fills.
+- `gsr_detector_node` - GSR: no skin contact (open circuit), electrodes shorted (pads touching, wet), or contact unstable for part of the window (loose fit or plug).
 
 *To stop and remove ALL containers*
 ```
