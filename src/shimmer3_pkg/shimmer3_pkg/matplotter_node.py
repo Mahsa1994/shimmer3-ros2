@@ -6,6 +6,9 @@ from rclpy.node import Node
 from std_msgs.msg import Float32
 from collections import deque
 import numpy as np
+import warnings
+# set_xlim warns on the very first point (start == end); harmless
+warnings.filterwarnings('ignore', message='Attempting to set identical')
 
 class MatPlotterNode(Node):
     def __init__(self):

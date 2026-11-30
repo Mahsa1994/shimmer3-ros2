@@ -1,183 +1,238 @@
-import sys, struct, serial, os
+import struct, serial
 import rclpy
+import rclpy.logging
 from rclpy.node import Node
-from rclpy.parameter import Parameter
-from scipy import signal
-from scipy.signal import find_peaks
-import numpy as np
+from rclpy.executors import ExternalShutdownException
 import subprocess
-from std_msgs.msg import Float32, Float32MultiArray, Int32
+from std_msgs.msg import Float32, Float32MultiArray
 import time
-syst = os.system
-sys.stdout.flush()
+
+FRAMESIZE = 8 # 1byte packet type + 3byte timestamp + 2 byte PPG(Int A13) + 2 byte GSR
+TICKS_PER_SAMPLE = int(32768 / 50) # the Shimmer's 32768 Hz clock at the 50 Hz sampling rate set below: exactly 655 per packet
+ACK_TIMEOUT = 3.0 # s
+TICK_TOLERANCE = 2 # device clock ticks a real packet's timestamp step may be off a whole number of samples
+MAX_STEP = 10 * 50 # samples: a longer jump in the device clock is a misread timestamp, not a gap
 
 class ros2_shimmer3(Node):
     def __init__(self):
         super().__init__('shimmer3_node')
         # Enable parameters
         self.declare_parameter('Sensor_Enable', True) # Enable to publish sensor data (true)
-        self.declare_parameter('Chunk_Enable', True) # Enable to publish chunk data (true)        
+        self.declare_parameter('Chunk_Enable', True) # Enable to publish chunk data (true)
         self.declare_parameter('Chunk_Length', 128) # Define the length of the chunk data
         self.declare_parameter('MAC_Addr', "74:D5:C6:52:65:C2") # Should be changed into your device name
         self.declare_parameter('Channel_Number', "6")
         self.declare_parameter('Device_Name', "/dev/rfcomm0")
-        
-        self.Parm_Sensor_Enable = self.get_parameter('Sensor_Enable').value 
-        self.Parm_Chunk_Enable = self.get_parameter('Chunk_Enable').value 
-        self.Parm_Chunk_Length = self.get_parameter('Chunk_Length').value 
-        self.Parm_MAC_Addr = self.get_parameter('MAC_Addr').value 
+        self.declare_parameter('status_period', 10.0) # s between stream status lines in the log
+
+        self.Parm_Sensor_Enable = self.get_parameter('Sensor_Enable').value
+        self.Parm_Chunk_Enable = self.get_parameter('Chunk_Enable').value
+        self.Parm_Chunk_Length = self.get_parameter('Chunk_Length').value
+        self.Parm_MAC_Addr = self.get_parameter('MAC_Addr').value
         self.Parm_Channel_Number = self.get_parameter('Channel_Number').value
         self.Parm_Device_Name = self.get_parameter('Device_Name').value
-
-        # Ensure the Bluetooth radio is available by running the '''$ hciconfig''' command.
-        # Scan for the Shimmer by running the '''$ hcitool scan''' command.
-
-        # Connect to Device via Bluetooth
-        bt_addr = self.Parm_MAC_Addr
-        print(f"bt_addr: {bt_addr}")
-        print(f"Device_Name: {self.Parm_Device_Name}")
-        try:
-            WAIT_SEC = 2
-            attempt = 0
-            # FIXED 2026-09-18: this loop only caught subprocess.CalledProcessError
-            # (which the `syst()`/os.system() calls never actually raise), not
-            # serial.SerialException - the real, common failure when the RFCOMM
-            # link is dead or refused. That exception was escaping straight to
-            # the outer `except serial.SerialException` below, ending the
-            # connection attempt after a SINGLE try instead of actually
-            # retrying like the loop structure implies. Also now closes the
-            # serial handle before retrying, so a failed attempt doesn't leave
-            # the port held open and compound "multiple access on port" style
-            # failures on the next try.
-            while True:
-                attempt += 1
-                try:
-                    syst("sudo rfcomm release 0") # release rfcomm0
-                    syst(f"sudo rfcomm bind 0 {bt_addr} {str(self.Parm_Channel_Number)}")
-                    syst(f"sudo chmod a+rw {self.Parm_Device_Name}") # (ch)ange (mod)e and let (a)ll users (r)ead or (w)rite to device
-                    self.ser = serial.Serial(self.Parm_Device_Name, 115200, timeout=1) # open port
-                    self.ser.write(b'\x07') # trigger data stream
-                    time.sleep(WAIT_SEC)
-                    data = self.ser.read(100) # read arbitrary 100B of data
-                    if data:
-                        print(f"{bt_addr} connection successful on channel {self.Parm_Channel_Number} and rfcomm port device {self.Parm_MAC_Addr} in container <CONTAINER_NAME>!")
-                        break # if the read data exists, success!
-                except (subprocess.CalledProcessError, serial.SerialException) as e:
-                    print(f"Connection attempt {attempt} failed: {e}")
-                    if getattr(self, 'ser', None) is not None:
-                        try:
-                            self.ser.close()
-                        except Exception:
-                            pass
-                        self.ser = None
-                print(f"Connection unsuccessful (attempt {attempt}), trying again")
-                time.sleep(1)
-
-            self.ser.flushInput()
-            self.get_logger().info("port opening, done.")
-
-            # send the set sensors command
-            self.ser.write(struct.pack('BBBB', 0x08 , 0x04, 0x01, 0x00))  #GSR and PPG
-            self.wait_for_ack()
-            self.get_logger().info("sensor setting, done.")
-
-            # Enable the internal expansion board power
-            self.ser.write(struct.pack('BB', 0x5E, 0x01))
-            self.wait_for_ack()
-            self.get_logger().info("enable internal expansion board power, done.")
-
-            # send the set sampling rate command
-            # self.sample_freq = 32768 / clock_wait = X Hz
-            self.sample_freq = 50
-            clock_wait = (2 << 14) / self.sample_freq
-            self.ser.write(struct.pack('<BH', 0x05, int(clock_wait)))
-            self.wait_for_ack()
-
-            # send start streaming command
-            self.ser.write(struct.pack('B', 0x07))
-            self.wait_for_ack()
-            self.get_logger().info("start command sending, done.")
-        
-        except serial.SerialException as e:
-            self.get_logger().error(f"Could not open serial port {e}")
-            self.ser = None
-            return
+        self.status_period = float(self.get_parameter('status_period').value)
 
         # Publishers
-        self.get_logger().info(f"Parm_Sensor_Enable: {self.Parm_Sensor_Enable}")
         if self.Parm_Sensor_Enable:
             self.pub_shimmer3_gsr_data = self.create_publisher(Float32, "biosensors/shimmer3_gsr/gsr", 10)
             self.pub_shimmer3_ppg_data = self.create_publisher(Float32, "biosensors/shimmer3_gsr/ppg", 10)
-            self.pub_shimmer3_ppg_filtered = self.create_publisher(Float32, "biosensors/shimmer3_gsr/ppg_filtered", 10)
- 
+
         if self.Parm_Chunk_Enable:
-            self.pub_shimmer3_gsr_chunk_data = self.create_publisher(Float32MultiArray, "biosensors/shimmer3_gsr/gsr_chunk", 10) 
+            self.pub_shimmer3_gsr_chunk_data = self.create_publisher(Float32MultiArray, "biosensors/shimmer3_gsr/gsr_chunk", 10)
             self.pub_shimmer3_ppg_chunk_data = self.create_publisher(Float32MultiArray, "biosensors/shimmer3_gsr/ppg_chunk", 10)
-      
+
         # Attribute Initializations
-        # Data
+        self.ser = None
+        self.buffer = bytearray() # received bytes not yet consumed as packets
+        self.last_timestamp = None
+        self.sync_errors = 0
         self.data_index = 0
-        self.gsr_data_index = 0
         self.gsr_chunk_data = []
-        self.ppg_data_index = 0
         self.ppg_chunk_data = []
-        self.ppg_buffer = []
-        self.buffer_size = 128
-        self.sample_frequency = 50.032613
-        self.prominence = 100
-        
-        # Read Data
+
+    def connect(self):
+        """Bind rfcomm, open the port and configure the Shimmer, retrying
+        until it works. Returns False only if ROS shuts down first."""
+        self.get_logger().info(f"Connecting to Shimmer {self.Parm_MAC_Addr} "
+                               f"(channel {self.Parm_Channel_Number}, {self.Parm_Device_Name})...")
+        attempt, last_reason = 0, None
+        while rclpy.ok():
+            attempt += 1
+            rfcomm_errors = self.bind_rfcomm()
+            try:
+                self.ser = serial.Serial(self.Parm_Device_Name, 115200, timeout=1) # open port
+                self.configure()
+                self.get_logger().info("Connected. Streaming GSR + PPG at 50 Hz.")
+                return True
+            except (serial.SerialException, OSError, TimeoutError) as e:
+                # rfcomm's own complaint (e.g. "Device or resource busy": another
+                # program holds the connection) is usually the real reason
+                reason = f"{e}" + (f" (rfcomm: {rfcomm_errors})" if rfcomm_errors else "")
+                # Retries run every ~1 s: log a reason once, then a reminder
+                # every 10 attempts while it stays the same
+                if reason != last_reason:
+                    self.get_logger().warning(f"Connection attempt {attempt} failed: {reason} - retrying")
+                elif attempt % 10 == 0:
+                    self.get_logger().warning(f"Still not connected after {attempt} attempts (same reason) - retrying")
+                last_reason = reason
+                # FIXED 2026-11-30: the port was only closed when opening it
+                # raised; a port that opened but sent no data stayed open, so
+                # this node itself kept the link busy for every later retry.
+                self.close_port()
+                time.sleep(1)
+        return False
+
+    def bind_rfcomm(self):
+        """(Re)bind /dev/rfcomm0 to the Shimmer. Returns rfcomm's error output,
+        if any - only reported when the connection attempt then fails, since
+        e.g. "Address already in use" is harmless when the host bound it."""
+        errors = []
+        for cmd in (["rfcomm", "release", "0"],
+                    ["rfcomm", "bind", "0", self.Parm_MAC_Addr, str(self.Parm_Channel_Number)],
+                    ["chmod", "a+rw", self.Parm_Device_Name]): # let (a)ll users (r)ead or (w)rite to device
+            # -n: fail instead of waiting for a password nobody will type
+            result = subprocess.run(["sudo", "-n"] + cmd, capture_output=True, text=True)
+            if result.returncode != 0 and result.stderr.strip():
+                error = result.stderr.strip().splitlines()[-1]
+                if error not in errors:
+                    errors.append(error)
+        return "; ".join(errors)
+
+    def configure(self):
+        # Is the sensor there at all? Starting a stream must produce data.
+        self.ser.write(b'\x07')
+        time.sleep(2)
+        if not self.ser.read(100):
+            raise TimeoutError("no data from the sensor (switched off, out of range, or connected elsewhere?)")
+        # Stop that stream before configuring, so the acks below can't be
+        # confused with 0xFF bytes inside data packets. Over a slow link its
+        # packets keep arriving for a while: wait until the port is quiet.
+        self.ser.write(b'\x20')
+        deadline = time.monotonic() + 5
+        while self.ser.read(4096) and time.monotonic() < deadline: # each read waits up to 1 s
+            pass
+        self.ser.reset_input_buffer()
+
+        # send the set sensors command
+        self.ser.write(struct.pack('BBBB', 0x08 , 0x04, 0x01, 0x00))  #GSR and PPG
+        self.wait_for_ack("set sensors")
+
+        # Enable the internal expansion board power (powers the PPG clip)
+        self.ser.write(struct.pack('BB', 0x5E, 0x01))
+        self.wait_for_ack("expansion board power")
+
+        # send the set sampling rate command
+        # self.sample_freq = 32768 / clock_wait = X Hz
+        self.sample_freq = 50
+        clock_wait = (2 << 14) / self.sample_freq
+        self.ser.write(struct.pack('<BH', 0x05, int(clock_wait)))
+        self.wait_for_ack("sampling rate")
+
+        # send start streaming command
+        self.ser.write(struct.pack('B', 0x07))
+        self.wait_for_ack("start streaming")
+
+    def stream(self):
+        """Read packets and publish them until ROS shuts down, logging one
+        stream status line every status_period."""
+        window_start = last_packet = time.monotonic()
+        n_samples = n_lost = 0
+        max_gap = 0.0
+        n_sync_errors_start = self.sync_errors
+
         while rclpy.ok() and self.Parm_Sensor_Enable:
-            (shimmer_raw_GSR, Shimmer_raw_PPG) = self.reading_shimmer3_data()
+            packet = self.read_packet()
+            if packet is not None:
+                n_steps, shimmer_raw_GSR, Shimmer_raw_PPG = packet
+                n_lost += n_steps - 1 # device clock: a step of 2+ samples = lost samples
+                n_samples += 1
+                now = time.monotonic()
+                max_gap, last_packet = max(max_gap, now - last_packet), now
+                if not rclpy.ok():
+                    break
+                self.publish(shimmer_raw_GSR, Shimmer_raw_PPG)
 
-            self.pub_shimmer3_gsr_data.publish(Float32(data = shimmer_raw_GSR))
-            self.pub_shimmer3_ppg_data.publish(Float32(data = Shimmer_raw_PPG))
+            now = time.monotonic()
+            if now - window_start >= self.status_period:
+                max_gap = max(max_gap, now - last_packet) # a pause still going on
+                self.log_status(n_samples, n_lost, self.sync_errors - n_sync_errors_start, max_gap, now - window_start)
+                window_start, n_samples, n_lost, n_sync_errors_start = now, 0, 0, self.sync_errors
+                max_gap, last_packet = 0.0, now # the next window counts only its own share of a pause
 
-            # PPG Filter Rolling Buffer
-            self.ppg_buffer.append(Shimmer_raw_PPG) # append raw data to this buffer
-            if len(self.ppg_buffer) > self.buffer_size: self.ppg_buffer.pop(0) # and pop out data from beginning once length is exceeded (constant length ppg_buffer)
+    def log_status(self, n_samples, n_lost, n_sync_errors, max_gap, period):
+        if n_samples == 0:
+            self.get_logger().error(f"Stream: no data from the sensor for {period:.0f} s - "
+                                    f"switched off, out of range, or battery empty?")
+            return
+        rate = n_samples / period
+        problems = []
+        if max_gap > 1.0: # packets normally arrive every 20 ms, in small Bluetooth bursts
+            problems.append(f"no data for {max_gap:.1f} s")
+        if n_lost:
+            problems.append(f"{n_lost} sample{'s' if n_lost > 1 else ''} lost (weak Bluetooth link?)")
+        if n_sync_errors:
+            problems.append(f"{n_sync_errors} byte{'s' if n_sync_errors > 1 else ''} skipped to resynchronise the stream")
+        if problems:
+            self.get_logger().warning(f"Stream: {rate:.1f} Hz, " + ", ".join(problems) + f" in the last {period:.0f} s")
+        else:
+            self.get_logger().info(f"Stream OK: {rate:.1f} Hz, no samples lost")
 
-            # Collect samples into a chunk list
-            if self.Parm_Chunk_Enable:
-                self.gsr_chunk_data.append(shimmer_raw_GSR)
-                self.ppg_chunk_data.append(Shimmer_raw_PPG)
+    def publish(self, shimmer_raw_GSR, Shimmer_raw_PPG):
+        self.pub_shimmer3_gsr_data.publish(Float32(data = shimmer_raw_GSR))
+        self.pub_shimmer3_ppg_data.publish(Float32(data = Shimmer_raw_PPG))
 
-                #print(self.bvp_data_index, stream_id.name, timestamp, sample) #For test
-                if self.data_index  == self.Parm_Chunk_Length - 1:
-                    # ppg_filtered = self.bandpass_filter(data=self.ppg_chunk_data) # Filter the chunk
+        # Collect samples into a chunk list
+        if self.Parm_Chunk_Enable:
+            self.gsr_chunk_data.append(shimmer_raw_GSR)
+            self.ppg_chunk_data.append(Shimmer_raw_PPG)
 
-                    # Publish chunk and filtered point (from chunk)
-                    self.pub_shimmer3_gsr_chunk_data.publish(Float32MultiArray(data = self.gsr_chunk_data))
-                    self.pub_shimmer3_ppg_chunk_data.publish(Float32MultiArray(data = self.ppg_chunk_data))
-                    # self.pub_shimmer3_ppg_filtered.publish(Float32(data = self.ppg_chunk_data[-1]))
+            if self.data_index  == self.Parm_Chunk_Length - 1:
+                # Publish chunk
+                self.pub_shimmer3_gsr_chunk_data.publish(Float32MultiArray(data = self.gsr_chunk_data))
+                self.pub_shimmer3_ppg_chunk_data.publish(Float32MultiArray(data = self.ppg_chunk_data))
 
-                    # Reset index and ref_array
-                    self.gsr_chunk_data = []
-                    self.ppg_chunk_data = []
-                    self.data_index = 0
+                # Reset index and ref_array
+                self.gsr_chunk_data = []
+                self.ppg_chunk_data = []
+                self.data_index = 0
 
-                else: self.data_index += 1
-            else: pass
+            else: self.data_index += 1
 
-    def reading_shimmer3_data(self):
-        ddata = ""
-        numbytes = 0
-        framesize = 8 # 1byte packet type + 3byte timestamp + 2 byte GSR + 2 byte PPG(Int A13)
-
-        while numbytes < framesize:
-            ddata = self.ser.read(framesize)
-            #ddata = ddata + test.decode('utf-8')
-            numbytes = len(ddata)
-        
-        data = ddata[0:framesize]
-        ddata = ddata[framesize:]
-        numbytes = len(ddata)
-
-        (packettype) = struct.unpack('B', data[0:1])
-        #(timestamp0, timestamp1, timestamp2) = struct.unpack('BBB', data[1:4])
+    def read_packet(self):
+        """Return (device clock steps since the previous packet, GSR kOhm,
+        PPG mV) of the next data packet, or None if nothing valid arrived
+        within the port's 1 s timeout."""
+        # FIXED 2026-11-30: used to read whole 8-byte frames and discard a
+        # short read, which shifts every later packet; bytes now accumulate.
+        # A packet is only trusted if it starts with 0x00 (data packet) and the
+        # next one does too, a whole number of samples later on the device
+        # clock. 0x00 alone is not enough: it is common inside packets, and
+        # misaligned "packets" were published as garbage and counted as
+        # thousands of lost samples. Checking the next packet also catches a
+        # packet cut short by bytes lost on a weak link (its header is fine).
+        while len(self.buffer) < 2 * FRAMESIZE:
+            data = self.ser.read(2 * FRAMESIZE - len(self.buffer))
+            if not data:
+                return None
+            self.buffer += data
+        timestamp = int.from_bytes(self.buffer[1:4], 'little')
+        next_timestamp = int.from_bytes(self.buffer[FRAMESIZE + 1:FRAMESIZE + 4], 'little')
+        if not (self.buffer[0] == 0x00 and self.buffer[FRAMESIZE] == 0x00 and
+                self.clock_steps(timestamp, next_timestamp) is not None):
+            del self.buffer[0] # not the start of a data packet: drop a byte until one is
+            self.sync_errors += 1
+            return None
+        # samples since the previous packet; a jump too long to believe (or
+        # the first packet) counts as none lost
+        n_steps = self.clock_steps(self.last_timestamp, timestamp) if self.last_timestamp is not None else None
+        n_steps = n_steps or 1
+        self.last_timestamp = timestamp
+        data = bytes(self.buffer[:FRAMESIZE])
+        del self.buffer[:FRAMESIZE]
 
         # read packet payload
-        (PPG_raw, GSR_raw) = struct.unpack('HH', data[4:framesize])
+        (PPG_raw, GSR_raw) = struct.unpack('HH', data[4:FRAMESIZE])
 
         # get current GSR range resistor value
         Range = ((GSR_raw >> 14) & 0xff)  # isolate the upper two bits
@@ -190,51 +245,68 @@ class ros2_shimmer3(Node):
         elif(Range == 3):
             Rf = 3300.0 # kohm
 
-        # convert GSR to kohm value (?? kohm or volts ??)
+        # convert GSR to kohm value
         gsr_to_volts = (GSR_raw & 0x3fff) * (3.0/4095.0)
         GSR_ohm = Rf/( (gsr_to_volts /0.5) - 1.0)
 
         # convert PPG to milliVolt value
         PPG_mv = PPG_raw * (3000.0/4095.0)
-        #print(GSR_ohm, type(GSR_ohm), PPG_mv, type(PPG_mv))
-        return (float(GSR_ohm), float(PPG_mv))
+        return (n_steps, float(GSR_ohm), float(PPG_mv))
 
-    def wait_for_ack(self):
-        ddata = ""
-        ack = struct.pack('B', 0xff)
-        while ddata != ack:
-            ddata = self.ser.read(1)
-            #self.get_logger().info("0x%02x" % ord(ddata[0]))
-            
-        return
+    def clock_steps(self, previous, timestamp):
+        """Samples between two device timestamps (3 bytes, 32768 Hz, wraps
+        every 512 s), or None if the step isn't a whole number of samples."""
+        ticks = (timestamp - previous) % (1 << 24)
+        n = round(ticks / TICKS_PER_SAMPLE)
+        if not 1 <= n <= MAX_STEP or abs(ticks - n * TICKS_PER_SAMPLE) > TICK_TOLERANCE:
+            return None
+        return n
+
+    def wait_for_ack(self, command):
+        deadline = time.monotonic() + ACK_TIMEOUT
+        while time.monotonic() < deadline:
+            if self.ser.read(1) == b'\xff':
+                return
+        raise TimeoutError(f"the sensor did not acknowledge the {command} command")
+
+    def close_port(self):
+        if self.ser is not None:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+            self.ser = None
 
     def cleanup(self):
-        self.get_logger().info("Cleaning...")
+        """Stop the sensor and release rfcomm0. Returns the line to log - by
+        the caller once the node is destroyed: after Ctrl+C, logging while the
+        node exists fails to publish to /rosout and prints an error."""
         try:
-            if self.ser and self.ser.is_open:   # if it exists and is open 
-                self.ser.close()                # then close it
-            
-            msg = f"sudo rfcomm release 0"      # and release rfcomm0
-            os.system(msg)
-            self.get_logger().info(msg)
-        
+            if self.ser and self.ser.is_open:
+                self.ser.write(b'\x20') # stop streaming (also turns the PPG clip's light off)
+            self.close_port()
+            result = subprocess.run(["sudo", "-n", "rfcomm", "release", "0"], capture_output=True, text=True)
+            if result.returncode == 0:
+                return "Stopped, rfcomm0 released."
+            reason = (result.stderr.strip().splitlines() or ["unknown error"])[-1]
+            return f"Stopped (rfcomm0 not released: {reason})."
         except Exception as e:
-            self.get_logger().error(f"Cleanup error: {e}")
+            return f"Stopped, but cleanup failed: {e}"
 
 def main(args=None):
     rclpy.init(args=args)
     node = ros2_shimmer3()
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        print('repeater stopped cleanly')
-    except BaseException:
-        print('exception in repeater:', file=sys.stderr)
-        raise
+        if node.connect():
+            node.stream()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
     finally:
-        node.cleanup()
+        stopped = node.cleanup()
         node.destroy_node()
-        rclpy.shutdown()
+        rclpy.logging.get_logger('shimmer3_node').info(stopped)
+        if rclpy.ok():
+            rclpy.shutdown()
 
 if __name__ == '__main__':
     main()

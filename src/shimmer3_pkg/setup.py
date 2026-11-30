@@ -17,7 +17,8 @@ setup(
         'setuptools',
         'rclpy',
         'numpy',
-        'heartpy',],
+        'heartpy',
+        'scipy',],
     zip_safe=True,
     maintainer='Wonse Jo',
     maintainer_email='wonsu0513@gmail.com',
@@ -30,5 +31,6 @@ setup(
             'data_processing = shimmer3_pkg.data_processing:main',
             'csv_writer = shimmer3_pkg.csv_writer:main',
             'bpm_detector_node = shimmer3_pkg.bpm_detector:main',
+            'gsr_detector_node = shimmer3_pkg.gsr_detector:main',
             'matplotter_node = shimmer3_pkg.matplotter_node:main',
         ],},)
