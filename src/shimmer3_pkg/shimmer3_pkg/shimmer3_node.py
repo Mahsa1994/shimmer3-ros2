@@ -3,15 +3,27 @@ import rclpy
 import rclpy.logging
 from rclpy.node import Node
 from rclpy.executors import ExternalShutdownException
+from rclpy.time import Time
 import subprocess
+from collections import deque
 from std_msgs.msg import Float32, Float32MultiArray
+from sensor_msgs.msg import JointState
 import time
+from shimmer3_pkg.device_clock import DeviceClock
 
 FRAMESIZE = 8 # 1byte packet type + 3byte timestamp + 2 byte PPG(Int A13) + 2 byte GSR
 TICKS_PER_SAMPLE = int(32768 / 50) # the Shimmer's 32768 Hz clock at the 50 Hz sampling rate set below: exactly 655 per packet
 ACK_TIMEOUT = 3.0 # s
 TICK_TOLERANCE = 2 # device clock ticks a real packet's timestamp step may be off a whole number of samples
 MAX_STEP = 10 * 50 # samples: a longer jump in the device clock isn't counted as lost samples (the gap is reported instead)
+# ADDED 2026-12-22: biosensors/shimmer3_gsr/stamped carries every sample with
+# its time. sensor_msgs/JointState is used only as a standard "header + named
+# values" container, so recording needs no custom message package:
+#   header.stamp  capture time of the sample on the ROS clock (from the
+#                 sensor's own clock, see device_clock.py)
+#   name          STAMPED_NAMES, position the matching values
+STAMPED_NAMES = ['gsr_kohm', 'ppg_mv', 'device_time_s']
+STAMPED_FRAME = 'shimmer3_gsr'
 
 class ros2_shimmer3(Node):
     def __init__(self):
@@ -37,6 +49,7 @@ class ros2_shimmer3(Node):
         if self.Parm_Sensor_Enable:
             self.pub_shimmer3_gsr_data = self.create_publisher(Float32, "biosensors/shimmer3_gsr/gsr", 10)
             self.pub_shimmer3_ppg_data = self.create_publisher(Float32, "biosensors/shimmer3_gsr/ppg", 10)
+            self.pub_shimmer3_stamped = self.create_publisher(JointState, "biosensors/shimmer3_gsr/stamped", 10)
 
         if self.Parm_Chunk_Enable:
             self.pub_shimmer3_gsr_chunk_data = self.create_publisher(Float32MultiArray, "biosensors/shimmer3_gsr/gsr_chunk", 10)
@@ -50,6 +63,10 @@ class ros2_shimmer3(Node):
         self.data_index = 0
         self.gsr_chunk_data = []
         self.ppg_chunk_data = []
+        self.clock = DeviceClock(TICKS_PER_SAMPLE, max_steps=MAX_STEP, tolerance=TICK_TOLERANCE) # sensor clock -> ROS clock
+        self.read_times = deque() # (bytes read in total after a read, ROS time of that read, ns)
+        self.bytes_read = 0
+        self.bytes_consumed = 0 # bytes removed from the front of self.buffer in total
 
     def connect(self):
         """Bind rfcomm, open the port and configure the Shimmer, retrying
@@ -63,6 +80,7 @@ class ros2_shimmer3(Node):
             try:
                 self.ser = serial.Serial(self.Parm_Device_Name, 115200, timeout=1) # open port
                 self.configure()
+                self.reset_stream()
                 self.get_logger().info("Connected. Streaming GSR + PPG at 50 Hz.")
                 return True
             except (serial.SerialException, OSError, TimeoutError) as e:
@@ -82,6 +100,14 @@ class ros2_shimmer3(Node):
                 self.close_port()
                 time.sleep(1)
         return False
+
+    def reset_stream(self):
+        """Start packet parsing and the clock mapping afresh (new connection)."""
+        self.buffer = bytearray()
+        self.last_timestamp = None
+        self.read_times.clear()
+        self.bytes_read = self.bytes_consumed = 0
+        self.clock.reset()
 
     def bind_rfcomm(self):
         """(Re)bind /dev/rfcomm0 to the Shimmer. Returns rfcomm's error output,
@@ -144,14 +170,15 @@ class ros2_shimmer3(Node):
         while rclpy.ok() and self.Parm_Sensor_Enable:
             packet = self.read_packet()
             if packet is not None:
-                n_steps, shimmer_raw_GSR, Shimmer_raw_PPG = packet
+                n_steps, shimmer_raw_GSR, Shimmer_raw_PPG, timestamp, arrival_ns = packet
                 n_lost += n_steps - 1 # device clock: a step of 2+ samples = lost samples
+                device_time, capture_ns = self.clock.update(timestamp, arrival_ns)
                 n_samples += 1
                 now = time.monotonic()
                 max_gap, last_packet = max(max_gap, now - last_packet), now
                 if not rclpy.ok():
                     break
-                self.publish(shimmer_raw_GSR, Shimmer_raw_PPG)
+                self.publish(shimmer_raw_GSR, Shimmer_raw_PPG, device_time, capture_ns)
 
             now = time.monotonic()
             if now - window_start >= self.status_period:
@@ -178,9 +205,16 @@ class ros2_shimmer3(Node):
         else:
             self.get_logger().info(f"Stream OK: {rate:.1f} Hz, no samples lost")
 
-    def publish(self, shimmer_raw_GSR, Shimmer_raw_PPG):
+    def publish(self, shimmer_raw_GSR, Shimmer_raw_PPG, device_time, capture_ns):
         self.pub_shimmer3_gsr_data.publish(Float32(data = shimmer_raw_GSR))
         self.pub_shimmer3_ppg_data.publish(Float32(data = Shimmer_raw_PPG))
+
+        stamped = JointState()
+        stamped.header.stamp = Time(nanoseconds = capture_ns).to_msg()
+        stamped.header.frame_id = STAMPED_FRAME
+        stamped.name = STAMPED_NAMES
+        stamped.position = [shimmer_raw_GSR, Shimmer_raw_PPG, device_time]
+        self.pub_shimmer3_stamped.publish(stamped)
 
         # Collect samples into a chunk list
         if self.Parm_Chunk_Enable:
@@ -201,8 +235,9 @@ class ros2_shimmer3(Node):
 
     def read_packet(self):
         """Return (device clock steps since the previous packet, GSR kOhm,
-        PPG mV) of the next data packet, or None if nothing valid arrived
-        within the port's 1 s timeout."""
+        PPG mV, raw 3-byte device timestamp, ROS time its bytes arrived (ns))
+        of the next data packet, or None if nothing valid arrived within the
+        port's 1 s timeout."""
         # FIXED 2026-11-30: used to read whole 8-byte frames and discard a
         # short read, which shifts every later packet; bytes now accumulate.
         # A packet is only trusted if it starts with 0x00 (data packet) and the
@@ -217,12 +252,17 @@ class ros2_shimmer3(Node):
             if not data:
                 return None
             self.buffer += data
+            # A packet is parsed only once the next two have arrived, so the
+            # time it is published is ~40 ms late. Its arrival is the time of
+            # the read that delivered its last byte.
+            self.bytes_read += len(data)
+            self.read_times.append((self.bytes_read, self.get_clock().now().nanoseconds))
         timestamp = int.from_bytes(self.buffer[1:4], 'little')
         next_start = next((k for k in range(1, 2 * FRAMESIZE + 1) if self.buffer[k] == 0x00 and
                            self.clock_steps(timestamp, int.from_bytes(self.buffer[k + 1:k + 4], 'little'),
                                             max_steps=1 << 24) is not None), None)
         if self.buffer[0] != 0x00 or next_start is None or next_start < FRAMESIZE:
-            del self.buffer[0] # not the start of a whole data packet: drop a byte until one is
+            self.consume(1) # not the start of a whole data packet: drop a byte until one is
             self.sync_errors += 1
             return None
         # samples since the previous packet; a jump too long to believe (or
@@ -230,8 +270,10 @@ class ros2_shimmer3(Node):
         n_steps = self.clock_steps(self.last_timestamp, timestamp) if self.last_timestamp is not None else None
         n_steps = n_steps or 1
         self.last_timestamp = timestamp
+        last_byte = self.bytes_consumed + FRAMESIZE - 1
+        arrival_ns = next(t for end, t in self.read_times if end > last_byte)
         data = bytes(self.buffer[:FRAMESIZE])
-        del self.buffer[:FRAMESIZE]
+        self.consume(FRAMESIZE)
 
         # read packet payload
         (PPG_raw, GSR_raw) = struct.unpack('HH', data[4:FRAMESIZE])
@@ -253,7 +295,14 @@ class ros2_shimmer3(Node):
 
         # convert PPG to milliVolt value
         PPG_mv = PPG_raw * (3000.0/4095.0)
-        return (n_steps, float(GSR_ohm), float(PPG_mv))
+        return (n_steps, float(GSR_ohm), float(PPG_mv), timestamp, arrival_ns)
+
+    def consume(self, n):
+        """Remove n bytes from the front of the buffer."""
+        del self.buffer[:n]
+        self.bytes_consumed += n
+        while self.read_times and self.read_times[0][0] <= self.bytes_consumed:
+            self.read_times.popleft() # every byte of that read is used up
 
     def clock_steps(self, previous, timestamp, max_steps=MAX_STEP):
         """Samples between two device timestamps (3 bytes, 32768 Hz, wraps

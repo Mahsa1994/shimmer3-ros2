@@ -32,6 +32,11 @@
   -  `shimmer3_node`
       - Connects to Bluetooth
       - Streams and publishes shimmer3 data as singles or chunks 
+      - `biosensors/shimmer3_gsr/gsr` (kOhm) and `biosensors/shimmer3_gsr/ppg` (mV): `std_msgs/Float32`, one message per sample, no timestamp. The detectors below read these.
+      - `biosensors/shimmer3_gsr/stamped` (added 2026-12-22): every sample with its time, for recording and analysis. `sensor_msgs/JointState`, used only as a standard "header + named values" message so the recorder needs no custom package: `name = [gsr_kohm, ppg_mv, device_time_s]` with the values in `position`.
+        - `device_time_s`: the sensor's own sample clock (32768 Hz, unwrapped). Spacing between samples is exact, and a step of 2+ sample periods means lost samples.
+        - `header.stamp`: when the sample was taken, on the ROS clock. Computed from the device clock plus the smallest Bluetooth delay seen in the last 10 s (`device_clock.py`), so it has no transmission jitter and follows clock drift, but is late by the constant minimum Bluetooth delay (a few ms). The `Float32` topics arrive ~40-120 ms after capture: each packet is only published once the next two have arrived, plus Bluetooth batching.
+        - The stamps need ~10 s after connecting (or after a stream interruption) to settle; start the node well before recording.
   -  `bpm_detector_node`
       - Subscribes to  `shimmer3_node`'s `biosensors/shimmer3_gsr/ppg` topic for live ppg data.
       - Uses `heartpy`'s machine learning models to clean data and determine peaks from a rolling buffer.
@@ -120,9 +125,10 @@ After connecting, each node prints one status line every 10 s (`status_period` p
 [INFO] [bpm_detector_node]: PPG OK: 50.0 Hz, heart rate 72 bpm
 [INFO] [gsr_detector_node]: GSR OK: 50.0 Hz, 4.21 uS, 1 SCR in the last 10 s
 ```
-- `shimmer3_node` - the Bluetooth stream: connection attempts (with `rfcomm`'s own error, e.g. "Device or resource busy" = another program holds the sensor), lost samples (from the sensor's own clock), pauses, and no data at all.
-- `bpm_detector_node` - PPG: reads 0 mV (clip unplugged / unpowered), no clear pulse (clip off, loose, moving), implausible or noisy heart rate. The first 10 s say "collecting" while its buffer fills.
-- `gsr_detector_node` - GSR: no skin contact (open circuit), electrodes shorted (pads touching, wet), or contact unstable for part of the window (loose fit or plug).
+Until `shimmer3_node` has connected, the detectors print "waiting for shimmer3_node to start streaming".
+- `shimmer3_node` - the Bluetooth stream: connection attempts (with `rfcomm`'s own error, e.g. "Device or resource busy" = another program holds the sensor), lost samples (from the sensor's own clock), bytes skipped to find the packet boundaries again (a packet is only published if the next one follows it on the sensor's clock, so damaged packets are dropped, never published), pauses, and no data at all.
+- `bpm_detector_node` - PPG: reads 0 mV (clip unplugged / unpowered), no clear pulse (clip off, loose, moving), implausible or noisy heart rate. The first 10 s say "collecting" while its buffer fills. The clip reads ~0 mV for a few seconds after the stream starts, so the checks skip its first 5 s.
+- `gsr_detector_node` - GSR: no skin contact (open circuit), electrodes shorted (pads touching, wet), or contact unstable for part of the window (loose fit or plug; under 0.5 s in a window is ignored as a glitch).
 
 *To stop and remove ALL containers*
 ```
